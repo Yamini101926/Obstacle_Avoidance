@@ -1,0 +1,371 @@
+"""Lab 6: Autonomous Obstacle Avoidance (touch -> stop -> turn -> continue to goal)."""
+import math, random, tkinter as tk
+from tkinter import ttk
+
+# ---------------------------------------------------------------------------
+# Constants (all distances in cm unless stated)
+# ---------------------------------------------------------------------------
+W, S = 200, 3                                # world size (cm), pixels per cm
+R, STEP, TOL = 6, 2.5, 8                     # robot radius, cm/step, goal tolerance
+SAFE = 15                                    # free distance needed to leave "escape" mode and head for the goal
+PAUSE = 8                                    # simulation steps the robot stays STOPPED after touching an obstacle
+MAX_ESCAPE = 80                              # safety limit for one sliding manoeuvre (steps)
+# Candidate directions (absolute degrees) checked after a touch: every 15 degrees
+ESC_ANGLES = range(0, 360, 15)
+START0, GOAL0 = (15.0, 15.0), (170.0, 170.0)   # default start and goal positions
+OBS0 = [(60, 60, 15), (110, 100, 15), (40, 125, 12), (130, 55, 12)]  # default obstacles: (x, y, radius)
+dist = math.hypot
+
+
+def bearing(x1, y1, x2, y2):                 # direction from point 1 to point 2
+    return math.degrees(math.atan2(y2 - y1, x2 - x1)) % 360
+
+
+def diff(target, cur):                       # shortest turn, -180 to 180
+    return (target - cur + 180) % 360 - 180
+
+
+class Obstacle:
+    """A circular obstacle. It also stores a random velocity, which is only
+    used when the 'Obstacles move' checkbox is ticked."""
+
+    def __init__(self, x, y, r):
+        self.x, self.y, self.r = float(x), float(y), float(r)
+        speed, angle = random.uniform(0.4, 1.0), random.uniform(0, 2 * math.pi)
+        self.vx, self.vy = speed * math.cos(angle), speed * math.sin(angle)
+
+
+class Simulation:
+    """World (start, goal, obstacles) + robot.
+
+    Behaviour:
+      1. Drive straight towards the goal.
+      2. When the robot TOUCHES an obstacle it STOPS right there (PAUSE steps).
+      3. From that spot it chooses a new direction: away from / along the
+         obstacle surface, free of obstacles, and as close as possible to the
+         direction of the goal.
+      4. It follows that direction until the way to the goal is clear, then
+         turns back to the goal again.
+    """
+
+    def __init__(self):
+        self.start, self.goal = START0, GOAL0
+        self.obstacles = [Obstacle(*o) for o in OBS0]
+        self.moving, self.noise = False, 1.0
+        self.reset_robot()
+
+    def reset_robot(self):
+        self.x, self.y = self.start
+        self.heading = bearing(self.x, self.y, *self.goal)
+        self.trail, self.scan = [(self.x, self.y)], []
+        self.steps = self.collisions = 0
+        self.was_touching = False
+        self.pause = 0                           # steps left to stay stopped
+        self.need_turn = False                   # True: after the stop, pick a new direction
+        self.escape, self.esc_steps = False, 0   # True while following the new direction
+        self.stop_points = []                    # where the robot touched obstacles (drawn as X)
+        self.status, self.last_ahead = "Ready", W
+
+    # ---- simulated distance sensor ----
+    def ray(self, ox, oy, h):
+        rad = math.radians(h)
+        ux, uy = math.cos(rad), math.sin(rad)
+        if not (0 <= ox <= W and 0 <= oy <= W):
+            return 0.0
+        best = min([W] + [(W - o) / u for o, u in ((ox, ux), (oy, uy)) if u > 1e-9]
+                   + [-o / u for o, u in ((ox, ux), (oy, uy)) if u < -1e-9])
+        for o in self.obstacles:
+            cx, cy = o.x - ox, o.y - oy
+            t = cx * ux + cy * uy
+            d2 = cx * cx + cy * cy - t * t
+            if d2 > o.r ** 2:
+                continue
+            if cx * cx + cy * cy <= o.r ** 2:
+                return 0.0
+            if 0 <= t - math.sqrt(o.r ** 2 - d2) < best:
+                best = t - math.sqrt(o.r ** 2 - d2)
+        return best
+
+    def sense(self, h, n=3):
+        """Noisy reading in direction h (centre + both edges, shortest wins)."""
+        rad = math.radians(h)
+        lx, ly = -math.sin(rad), math.cos(rad)
+        return min(sum(max(0.0, self.ray(self.x + o * lx, self.y + o * ly, h)
+                           + random.uniform(-self.noise, self.noise)) for _ in range(n)) / n
+                   for o in (0, R + 2, -(R + 2)))
+
+    # ---- contact detection and the new direction after a touch ----
+    def touched_obstacle(self):
+        """Return the obstacle the robot is touching (true geometry), or None."""
+        for o in self.obstacles:
+            if dist(self.x - o.x, self.y - o.y) < o.r + R:
+                return o
+        return None
+
+    def escape_heading(self):
+        """Called from the touch point. Look all around (every 15 deg) and return
+        the direction that
+          - does not point INTO the obstacle (it moves away or slides along it),
+          - is free of other obstacles / walls, and
+          - is closest to the direction of the goal.
+        Returns None if no direction is possible."""
+        o = self.touched_obstacle()
+        want = bearing(self.x, self.y, *self.goal)
+        if o:
+            nx, ny = self.x - o.x, self.y - o.y       # from obstacle centre to robot
+            n = dist(nx, ny) or 1e-9
+            nx, ny = nx / n, ny / n
+        best, err = None, None
+        self.scan = []
+        for a in ESC_ANGLES:
+            rad = math.radians(a)
+            self.scan.append(a)
+            if o and (math.cos(rad) * nx + math.sin(rad) * ny) < -0.05:
+                continue                                # would drive into the obstacle
+            if self.ray(self.x, self.y, a) < 12:        # blocked by a wall / other obstacle
+                continue
+            e = abs(diff(want, a))
+            if err is None or e < err:
+                best, err = a, e
+        return best
+
+    def move_robot(self):
+        rad = math.radians(self.heading)
+        self.x = min(max(self.x + STEP * math.cos(rad), R), W - R)
+        self.y = min(max(self.y + STEP * math.sin(rad), R), W - R)
+
+    def move_obstacles(self):
+        for o in self.obstacles:
+            o.x, o.y = o.x + o.vx, o.y + o.vy
+            if o.x - o.r < 0 or o.x + o.r > W:
+                o.vx, o.x = -o.vx, min(max(o.x, o.r), W - o.r)
+            if o.y - o.r < 0 or o.y + o.r > W:
+                o.vy, o.y = -o.vy, min(max(o.y, o.r), W - o.r)
+
+    # ---- one control step ----
+    def step(self):
+        if self.moving:
+            self.move_obstacles()
+        gx, gy = self.goal
+        d = dist(gx - self.x, gy - self.y)
+        if d <= TOL:
+            self.status = "Goal reached"
+            return
+        want = bearing(self.x, self.y, gx, gy)
+
+        # 1) Collision check: the moment contact begins, STOP.
+        touching = self.touched_obstacle() is not None
+        if touching and not self.was_touching:
+            self.collisions += 1
+            self.pause, self.need_turn, self.escape = PAUSE, True, False
+            self.stop_points.append((self.x, self.y))
+        self.was_touching = touching
+
+        # 2) Stay stopped for PAUSE steps (robot does not move at all)
+        if self.pause > 0:
+            self.pause -= 1
+            self.status = "Touched obstacle - stopped"
+            self.last_ahead = 0.0
+            self.steps += 1
+            return
+
+        # 3) After the stop: choose a new direction from the touch point
+        if self.need_turn:
+            h = self.escape_heading()
+            if h is None:
+                self.status = "Blocked - waiting"
+                return
+            self.heading, self.need_turn = h, False
+            self.escape, self.esc_steps = True, 0
+
+        # 4) While escaping keep the new direction until the way to the goal is clear
+        if self.escape:
+            self.esc_steps += 1
+            self.status = "Changing direction"
+            if (not touching and self.esc_steps >= 3 and
+                    (self.sense(want) > SAFE + R or self.esc_steps > MAX_ESCAPE)):
+                self.escape = False
+        if not self.escape:
+            self.heading = want                       # head for the goal
+            self.status = "Running"
+        self.scan = [] if not self.escape else self.scan
+
+        self.last_ahead = self.ray(self.x, self.y, self.heading)
+        self.move_robot()
+        self.steps += 1
+
+        self.trail = (self.trail + [(self.x, self.y)])[-3000:]
+
+    # ---- editing the world ----
+    def add_obstacle(self, x, y, r):
+        if (all(dist(x - a, y - b) >= r + R + 6 for a, b in (self.start, self.goal, (self.x, self.y)))
+                and 0 <= x - r and x + r <= W and 0 <= y - r and y + r <= W):
+            self.obstacles.append(Obstacle(x, y, r))
+
+    def remove_obstacle_at(self, x, y):
+        for o in reversed(self.obstacles):
+            if dist(x - o.x, y - o.y) <= o.r:
+                self.obstacles.remove(o)
+                return
+
+    def point_ok(self, x, y):
+        return (R <= x <= W - R and R <= y <= W - R
+                and all(dist(x - o.x, y - o.y) > o.r + R + 2 for o in self.obstacles))
+
+    def set_goal(self, x, y):
+        if self.point_ok(x, y):
+            self.goal = (x, y)
+
+    def set_start(self, x, y):
+        if self.point_ok(x, y):
+            self.start = (x, y)
+            self.reset_robot()
+
+    def random_obstacles(self, n=6):
+        self.obstacles = []
+        for _ in range(500):
+            if len(self.obstacles) >= n:
+                break
+            r = random.uniform(8, 16)
+            x, y = random.uniform(r, W - r), random.uniform(r, W - r)
+            if (any(dist(x - a, y - b) < r + 30 for a, b in (self.start, self.goal))
+                    or any(dist(x - o.x, y - o.y) < r + o.r + 16 for o in self.obstacles)):
+                continue
+            self.obstacles.append(Obstacle(x, y, r))
+
+
+class App:
+    """The tkinter user interface."""
+
+    def __init__(self, root):
+        self.root, self.sim, self.running = root, Simulation(), False
+        root.title("Lab 6: Autonomous Obstacle Avoidance (touch -> stop -> turn)")
+        root.resizable(False, False)
+        self.cv = tk.Canvas(root, width=W * S, height=W * S, bg="white",
+                            highlightthickness=1, highlightbackground="black")
+        self.cv.grid(row=0, column=0, padx=8, pady=8)
+        self.cv.bind("<Button-1>", self.on_click)
+        p = ttk.Frame(root)
+        p.grid(row=0, column=1, sticky="n", padx=(0, 10), pady=8)
+
+        self.run_btn = ttk.Button(p, text="Start", width=22, command=self.toggle_run)
+        self.run_btn.pack(pady=2)
+        for text, cmd in (("Reset robot", self.sim.reset_robot), ("Random obstacles", self.random_obs),
+                          ("Default course", self.default_course), ("Clear obstacles", self.clear_obs)):
+            ttk.Button(p, text=text, width=22, command=cmd).pack(pady=2)
+
+        ttk.Separator(p).pack(fill="x", pady=8)
+        ttk.Label(p, text="Mouse click does:", font=("Arial", 10, "bold")).pack(anchor="w")
+        self.mode = tk.StringVar(value="add")
+        for text, val in (("Add obstacle", "add"), ("Remove obstacle", "remove"),
+                          ("Move goal", "goal"), ("Move start", "start")):
+            ttk.Radiobutton(p, text=text, value=val, variable=self.mode).pack(anchor="w")
+
+        ttk.Separator(p).pack(fill="x", pady=8)
+        self.moving_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(p, text="Obstacles move", variable=self.moving_var,
+                        command=lambda: setattr(self.sim, "moving", self.moving_var.get())).pack(anchor="w")
+        self.beam, self.trail = tk.BooleanVar(value=True), tk.BooleanVar(value=True)
+        ttk.Checkbutton(p, text="Show sensor beam", variable=self.beam).pack(anchor="w")
+        ttk.Checkbutton(p, text="Show path trail", variable=self.trail).pack(anchor="w")
+
+        sliders = []
+        for label, lo, hi, init in (("Speed", 1, 8, 2), ("New obstacle radius (cm)", 6, 25, 12),
+                                    ("Sensor noise (cm)", 0, 8, 1)):
+            ttk.Label(p, text=label).pack(anchor="w", pady=(6, 0))
+            var = tk.DoubleVar(value=init)
+            ttk.Scale(p, from_=lo, to=hi, variable=var, length=170).pack(anchor="w")
+            sliders.append(var)
+        self.speed, self.obs_size, self.noise = sliders
+
+        ttk.Separator(p).pack(fill="x", pady=8)
+        self.info = tk.StringVar()
+        ttk.Label(p, textvariable=self.info, font=("Courier New", 10), justify="left").pack(anchor="w")
+        self.tick()
+
+    def toggle_run(self):
+        self.running = not self.running
+        self.run_btn.config(text="Pause" if self.running else "Start")
+
+    def random_obs(self):
+        self.sim.random_obstacles()
+        self.sim.reset_robot()
+
+    def default_course(self):
+        self.sim.obstacles = [Obstacle(*o) for o in OBS0]
+        self.sim.start, self.sim.goal = START0, GOAL0
+        self.sim.reset_robot()
+
+    def clear_obs(self):
+        self.sim.obstacles = []
+
+    def on_click(self, e):
+        x, y, s = e.x / S, W - e.y / S, self.sim
+        {"add": lambda: s.add_obstacle(x, y, self.obs_size.get()), "remove": lambda: s.remove_obstacle_at(x, y),
+         "goal": lambda: s.set_goal(x, y), "start": lambda: s.set_start(x, y)}[self.mode.get()]()
+
+    def px(self, x, y):
+        return x * S, (W - y) * S
+
+    def circle(self, x, y, r, **kw):
+        (x1, y1), (x2, y2) = self.px(x - r, y + r), self.px(x + r, y - r)
+        self.cv.create_oval(x1, y1, x2, y2, **kw)
+
+    def line(self, pts, **kw):
+        self.cv.create_line(*[c for p in pts for c in self.px(*p)], **kw)
+
+    def text(self, x, y, t, dx=0, dy=0, **kw):
+        px, py = self.px(x, y)
+        self.cv.create_text(px + dx, py + dy, text=t, **kw)
+
+    def draw(self):
+        s = self.sim
+        self.cv.delete("all")
+        for v in range(0, W + 1, 25):
+            self.line([(v, 0), (v, W)], fill="#e3e3e3")
+            self.line([(0, v), (W, v)], fill="#e3e3e3")
+            if v:
+                self.text(v, 0, str(v), dy=-8, fill="#888", font=("Arial", 8))
+                self.text(0, v, str(v), dx=10, fill="#888", font=("Arial", 8))
+        for o in s.obstacles:
+            self.circle(o.x, o.y, o.r, fill="#333", outline="black")
+        self.circle(*s.start, 4, fill="#2e9e44", outline="")
+        self.text(*s.start, "Start", dy=14, fill="#2e9e44", font=("Arial", 9, "bold"))
+        self.circle(*s.goal, TOL, outline="red", dash=(4, 3))
+        self.circle(*s.goal, 3, fill="red", outline="")
+        self.text(*s.goal, "Goal", dy=-16, fill="red", font=("Arial", 9, "bold"))
+        if self.trail.get() and len(s.trail) > 1:
+            self.line(s.trail, fill="#2a6fdb", width=2)
+        # Mark every place where the robot touched an obstacle and stopped
+        for sx, sy in s.stop_points:
+            self.text(sx, sy, "X", fill="#d62728", font=("Arial", 10, "bold"))
+
+        def ray(h, length, **kw):
+            r = math.radians(h)
+            self.line([(s.x, s.y), (s.x + length * math.cos(r), s.y + length * math.sin(r))], **kw)
+        if self.beam.get():
+            for h in s.scan:
+                ray(h, 30, fill="#f0b070", dash=(2, 3))
+            ray(s.heading, min(s.last_ahead, 60), fill="#e67e00", width=2)
+        stopped = s.pause > 0
+        self.circle(s.x, s.y, R, fill="#d62728" if (stopped or s.was_touching) else "#1f77b4", outline="black")
+        ray(s.heading, 12, fill="black", width=2, arrow=tk.LAST)
+
+        self.info.set(f"Status : {s.status}\nx      : {s.x:6.1f} cm\ny      : {s.y:6.1f} cm\n"
+                      f"Heading: {s.heading:6.1f} deg\nAhead  : {s.last_ahead:6.1f} cm\n"
+                      f"To goal: {dist(s.goal[0] - s.x, s.goal[1] - s.y):6.1f} cm\n"
+                      f"Steps  : {s.steps}\nHits   : {s.collisions}")
+
+    def tick(self):
+        self.sim.noise = self.noise.get()
+        if self.running:
+            for _ in range(round(self.speed.get())):
+                self.sim.step()
+        self.draw()
+        self.root.after(30, self.tick)
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
